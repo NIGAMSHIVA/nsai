@@ -13,8 +13,6 @@ from email.mime.text import MIMEText
 
 from rag_engine import rag_pipeline
 
-
-
 load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -30,8 +28,8 @@ lm = dspy.LM(
 
 dspy.configure(lm=lm)
 
-
 IntentType = Literal["rag", "web", "email"]
+
 
 class ConversationState(TypedDict, total=False):
     query: str
@@ -40,9 +38,27 @@ class ConversationState(TypedDict, total=False):
     debug: Dict[str, Any]
 
 
+# ----------------------------
+# Router (FIXED)
+# ----------------------------
+
 class ClassifyIntent(dspy.Signature):
+    """
+    You are an intent router for a multi-agent system.
+
+    Choose exactly ONE intent:
+    - rag: ONLY if the answer is very likely present in the uploaded PDFs / vector DB.
+    - web: if the query is about something NOT in the PDFs, is weird/unrelated/vague,
+           needs up-to-date info, or you are NOT confident RAG has it.
+    - email: if the user wants to send an email (includes any email address or phrases like
+             'send email', 'mail to', 'compose email').
+
+    IMPORTANT RULE:
+    If you are unsure between rag and web, choose web.
+    """
     query = dspy.InputField()
-    intent = dspy.OutputField(desc="rag | web | email")
+    intent = dspy.OutputField(desc="Return only one word: rag OR web OR email")
+
 
 class IntentRouter(dspy.Module):
     def __init__(self):
@@ -52,8 +68,45 @@ class IntentRouter(dspy.Module):
     def forward(self, query: str):
         return self.predict(query=query)
 
+
 intent_router = IntentRouter()
 
+
+def _normalize_intent(raw: str | None) -> IntentType:
+    """
+    Normalize/validate LLM output.
+    IMPORTANT: default to 'web' if invalid/unknown (not 'rag').
+    """
+    if not raw:
+        return "web"
+    cleaned = raw.strip().lower()
+
+    # sometimes models output extra text like "intent: web"
+    if "web" in cleaned and cleaned not in ("web", "rag", "email"):
+        return "web"
+    if "rag" in cleaned and cleaned not in ("web", "rag", "email"):
+        return "rag"
+    if "email" in cleaned and cleaned not in ("web", "rag", "email"):
+        return "email"
+
+    if cleaned in ("rag", "web", "email"):
+        return cleaned 
+
+    return "web"
+
+
+def _looks_like_email_query(q: str) -> bool:
+    email_pattern = r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
+    if re.search(email_pattern, q):
+        return True
+    keywords = ["send email", "mail to", "compose email", "email to", "send a mail", "draft email"]
+    ql = q.lower()
+    return any(k in ql for k in keywords)
+
+
+# ----------------------------
+# Agents
+# ----------------------------
 
 def rag_agent(state: ConversationState) -> ConversationState:
     result = rag_pipeline(question=state["query"])
@@ -80,6 +133,7 @@ def web_search_agent(state: ConversationState) -> ConversationState:
     state["answer"] = str(out).strip()
     return state
 
+
 def email_agent(state: ConversationState) -> ConversationState:
     q = state["query"]
 
@@ -90,7 +144,7 @@ def email_agent(state: ConversationState) -> ConversationState:
 
     if not receiver_email:
         state["intent"] = "email"
-        state["answer"] = " No email address found."
+        state["answer"] = "No email address found."
         return state
 
     purpose = q.replace(receiver_email, "").strip()
@@ -123,9 +177,7 @@ Rules:
         subject = raw_output.split("SUBJECT:")[1].split("BODY:")[0].strip()
         subject = subject.replace("\\n", "\n")
         body = raw_output.split("BODY:")[1].strip()
-
         body = body.replace("\\n", "\n")
-
 
     email_host = os.getenv("EMAIL_HOST")
     email_port = int(os.getenv("EMAIL_PORT", "587"))
@@ -134,7 +186,7 @@ Rules:
 
     if not all([email_host, email_user, email_pass]):
         state["intent"] = "email"
-        state["answer"] = " Email server credentials missing."
+        state["answer"] = "Email server credentials missing."
         return state
 
     try:
@@ -150,20 +202,41 @@ Rules:
         server.quit()
 
         state["intent"] = "email"
-        state["answer"] = f" Email sent successfully to {receiver_email}."
-
+        state["answer"] = f"Email sent successfully to {receiver_email}."
         return state
 
     except Exception as e:
         state["intent"] = "email"
-        state["answer"] = f" Failed to send email: {str(e)}"
+        state["answer"] = f"Failed to send email: {str(e)}"
         return state
 
 
+# ----------------------------
+# Graph nodes
+# ----------------------------
+
 def classify_intent_node(state: ConversationState) -> ConversationState:
-    pred = intent_router(state["query"])
-    state["intent"] = (pred.intent or "rag").lower()
+    q = state["query"]
+
+    # Hard-boost email routing if query clearly looks like email
+    if _looks_like_email_query(q):
+        state["intent"] = "email"
+        state["debug"] = {**(state.get("debug") or {}), "router_override": "email"}
+        return state
+
+    pred = intent_router(q)
+
+    raw_intent = getattr(pred, "intent", None)
+    intent = _normalize_intent(raw_intent)
+
+    state["intent"] = intent
+    state["debug"] = {
+        **(state.get("debug") or {}),
+        "router_raw_intent": raw_intent,
+        "router_final_intent": intent,
+    }
     return state
+
 
 def route_from_intent(state: ConversationState) -> str:
     if state["intent"] == "web":
